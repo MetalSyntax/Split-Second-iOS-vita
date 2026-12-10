@@ -37,6 +37,8 @@ extern const int objc_imports_count;
 extern const import_entry patch_imports[];
 extern const int patch_imports_count;
 
+const import_entry *objc_class_import(const char *name);
+
 // iOS ARM SoftFP calling convention: float and double arguments pass in integer registers (r0..r3).
 // Because VitaSDK targets hardfp by default, any imported function that passes or returns floats
 // must be decorated with this attribute.

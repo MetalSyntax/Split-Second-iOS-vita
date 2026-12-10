@@ -25,7 +25,7 @@ endif()
 
 ## vitaGL vendorizada con compilación en softfp (OBLIGATORIO para evitar pantalla negra en PS Vita)
 set(VITAGL_VENDOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/vitaGL)
-set(VITAGL_MAKE_FLAGS_STR "SOFTFP_ABI=1 NO_DEBUG=1 HAVE_SHADER_CACHE=1 NO_SPLASHSCREEN=1 HAVE_GLSL_UBOS=1 SAMPLERS_SPEEDHACK=1 DRAW_SPEEDHACK=2")
+set(VITAGL_MAKE_FLAGS_STR "SOFTFP_ABI=1 NO_DEBUG=1 HAVE_SHADER_CACHE=1 NO_SPLASHSCREEN=1 HAVE_GLSL_UBOS=1 SAMPLERS_SPEEDHACK=1 DRAW_SPEEDHACK=2 UNPURE_TEXCOORDS=1")
 separate_arguments(VITAGL_MAKE_FLAGS UNIX_COMMAND "${VITAGL_MAKE_FLAGS_STR}")
 include(ExternalProject)
 ExternalProject_Add(
@@ -49,7 +49,9 @@ include_directories(
 
 # -ffixed-r9: el código de iOS trata r9 como temporal sin guardarlo. Si el loader usara r9,
 # cualquier llamada a/desde el juego lo podría corromper.
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -O2 -g -ffixed-r9 -mfloat-abi=softfp -DSKIP_SPLASHSCREEN -Wall -Wno-unused-function -D_GNU_SOURCE")
+set(CMAKE_C_FLAGS_DEBUG "-O3 -g")
+set(CMAKE_ASM_FLAGS_DEBUG "-g")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -O3 -g -ffixed-r9 -mfloat-abi=softfp -DSKIP_SPLASHSCREEN -Wall -Wno-unused-function -D_GNU_SOURCE")
 set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} -ffixed-r9 -mfloat-abi=softfp")
 
 add_executable(${CMAKE_PROJECT_NAME}
@@ -86,6 +88,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
   kubridge_stub
   SceAppMgr_stub
   SceCtrl_stub
+  SceMotion_stub
   SceTouch_stub
   SceDisplay_stub
   SceSysmodule_stub
@@ -100,12 +103,14 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
   SceIme_stub
 )
 
+add_subdirectory("/Volumes/TOSHIBA EXT/PSVITA Develop/menu-extras-vita" vita_extras_menu)
+target_link_libraries(${CMAKE_PROJECT_NAME} vita_extras_menu)
+
 vita_create_self(eboot.bin ${CMAKE_PROJECT_NAME} UNSAFE NOASLR)
 vita_create_vpk(${VITA_VPKNAME}.vpk ${VITA_TITLEID} eboot.bin
   VERSION ${VITA_VERSION}
   NAME ${VITA_APP_NAME}
   FILE ${CMAKE_SOURCE_DIR}/extras/livearea/icon0.png sce_sys/icon0.png
-  FILE ${CMAKE_SOURCE_DIR}/extras/livearea/pic0.png sce_sys/pic0.png
   FILE ${CMAKE_SOURCE_DIR}/extras/livearea/bg0.png sce_sys/livearea/contents/bg0.png
   FILE ${CMAKE_SOURCE_DIR}/extras/livearea/startup.png sce_sys/livearea/contents/startup.png
   FILE ${CMAKE_SOURCE_DIR}/extras/livearea/template.xml sce_sys/livearea/contents/template.xml

@@ -3,6 +3,7 @@
  * @brief Game-specific hooks, memory patches, and custom symbol intercepts for Split/Second.
  */
 #include <fcntl.h>
+#include <kubridge.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,7 @@
 #include "imports.h"
 #include "log.h"
 #include "macho.h"
+#include "objc.h"
 #include "patch.h"
 
 // C++ allocation & exception personality stubs
@@ -27,10 +29,6 @@ static int p_open(const char *path, int flags, int mode) {
     int fd = open(darwin_path(path, p, sizeof(p)), flags, mode);
     l_debug("open(%s, 0x%x) -> %d", p, flags, fd);
     return fd;
-}
-
-static int p_fstat(int fd, struct stat *st) {
-    return fstat(fd, st);
 }
 
 static off_t p_lseek(int fd, off_t offset, int whence) {
@@ -80,7 +78,7 @@ static int p_fprintf(FILE *stream, const char *fmt, ...) {
 
 static int p_UIApplicationMain(int argc, char *argv[], void *principalClassName, void *delegateClassName) {
     l_info("UIApplicationMain called (argc=%d)", argc);
-    return 0;
+    return objc_ui_application_main(argc, argv, principalClassName, delegateClassName);
 }
 
 // Game-specific import tables for Split/Second
@@ -89,7 +87,6 @@ const import_entry patch_imports[] = {
     {"_read", (uintptr_t)p_read, 0},
     {"_write", (uintptr_t)p_write, 0},
     {"_lseek", (uintptr_t)p_lseek, 0},
-    {"_fstat", (uintptr_t)p_fstat, 0},
     {"_remove", (uintptr_t)p_remove, 0},
     {"_getenv", (uintptr_t)p_getenv, 0},
     {"_setenv", (uintptr_t)p_setenv, 0},
@@ -104,8 +101,18 @@ const import_entry patch_imports[] = {
 };
 const int patch_imports_count = sizeof(patch_imports) / sizeof(patch_imports[0]);
 
+static void patch_arm32(uint32_t vm_addr, uint32_t insn) {
+    void *dst = (void *)(vm_addr + MACHO_SLIDE);
+    kuKernelCpuUnrestrictedMemcpy(dst, &insn, 4);
+    kuKernelFlushCaches(dst, 4);
+}
+
 void patch_init(void) {
     l_info("Initializing patches for Split/Second...");
+    // Ocultar botones virtuales con opacidad 0% (forzar alpha = 0.0f en CHUD::DrawCarStatus)
+    patch_arm32(0x000c74a0, 0xee700ae0); // vsub.f32 s1, s1, s1
+    patch_arm32(0x000c752c, 0xee333a43); // vsub.f32 s6, s6, s6
+    l_info("Patched virtual HUD button opacity to 0%%");
 }
 
 void patch_frame(void) {

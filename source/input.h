@@ -32,3 +32,8 @@ void input_init(void);
  * @brief Polls physical button state and updates projected touch positions.
  */
 void input_poll(void);
+
+/**
+ * @brief Returns simulated iOS accelerometer (x, y, z) combining SceMotion, left stick, and D-pad.
+ */
+void input_get_accel(double *ax, double *ay, double *az);

@@ -49,9 +49,25 @@ uint32_t call_guest(void *fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3
 /**
  * @brief Invokes a 6-argument guest function preserving r9 register.
  */
-uint32_t call_guest6(void *fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
+uint64_t call_guest6(void *fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
 
 /**
  * @brief Returns the primary entry point address discovered from LC_MAIN or LC_UNIXTHREAD.
  */
 uintptr_t macho_entry(void);
+
+/**
+ * @brief Looks up a Mach-O section by segment and section name.
+ * @return 1 if found (populating addr and size in runtime address space), 0 otherwise.
+ */
+int macho_section(const char *seg, const char *name, uint32_t *addr, uint32_t *size);
+
+/**
+ * @brief Returns 1 if pointer lies within the loaded Mach-O image address range.
+ */
+int macho_in_image(const void *p);
+
+/**
+ * @brief Relocates a raw Mach-O virtual address if it falls within [img_lo, img_hi).
+ */
+uintptr_t macho_fix_ptr(uintptr_t v);

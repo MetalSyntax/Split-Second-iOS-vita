@@ -42,7 +42,8 @@
 #endif
 
 #define ALIGN(x, a) (((x) + (a)-1) & ~((a)-1))
-#define THUNK_ARENA_SIZE 0x20000
+#define THUNK_ARENA_SIZE 0x40000
+#define MAX_SECTS 96
 
 typedef struct {
     char segname[16];
@@ -71,15 +72,39 @@ static const uint8_t *file_data;
 static uint32_t file_slice_offset;
 static uint32_t text_vm, text_size;
 static uint32_t data_vm, data_size;
+static uint32_t img_lo = 0xFFFFFFFF, img_hi = 0;
 static uintptr_t text_real;
 static uint8_t *text_buf;
 static const nlist *symtab;
 static uint32_t nsyms;
 static const char *strtab;
 static dysymtab_command *dysym;
+static section *g_sects[MAX_SECTS];
+static int g_nsects;
 static uint32_t mod_init_addr, mod_init_count;
 static uintptr_t macho_entry_addr = 0;
 static int macho_entry_is_offset = 0;
+
+int macho_in_image(const void *p) {
+    return img_hi && (uintptr_t)p >= MACHO_SLIDE + img_lo && (uintptr_t)p < MACHO_SLIDE + img_hi;
+}
+
+uintptr_t macho_fix_ptr(uintptr_t v) {
+    if (img_hi && v >= img_lo && v < img_hi)
+        return MACHO_SLIDE + v;
+    return v;
+}
+
+int macho_section(const char *seg, const char *name, uint32_t *addr, uint32_t *size) {
+    for (int i = 0; i < g_nsects; i++) {
+        if (!strncmp(g_sects[i]->sectname, name, 16) && (!seg || !strncmp(g_sects[i]->segname, seg, 16))) {
+            *addr = MACHO_SLIDE + g_sects[i]->addr;
+            *size = g_sects[i]->size;
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static uint32_t *thunk_head;
 static uint32_t *thunk_end;
@@ -123,17 +148,20 @@ static uintptr_t make_unimpl_thunk(const char *name) {
 
 static int is_data_symbol(const char *name) {
     if (!name) return 0;
-    if (strncmp(name, "_OBJC_CLASS_$_", 14) == 0) return 1;
-    if (strncmp(name, "_OBJC_METACLASS_$_", 18) == 0) return 1;
-    if (strncmp(name, "_OBJC_IVAR_$_", 13) == 0) return 1;
-    if (strncmp(name, "__objc_", 7) == 0) return 1;
-    if (strncmp(name, "___CF", 5) == 0) return 1;
-    if (strncmp(name, "_kCF", 4) == 0) return 1;
-    if (strncmp(name, "_kEAGL", 6) == 0) return 1;
-    if (strncmp(name, "__ZTV", 5) == 0) return 1;
-    if (strncmp(name, "_kCA", 4) == 0) return 1;
-    if (strncmp(name, "_kAB", 4) == 0) return 1;
-    return 0;
+    static const char *const pre[] = {
+        "_OBJC_CLASS_$_", "_OBJC_METACLASS_$_", "_OBJC_IVAR_$_", "_OBJC_EHTYPE_", "__objc_",
+        "___CF", "_kCF", "_kEAGL", "_kCA", "_kCG", "_kSC", "_kAB", "_kAudio",
+        "__ZTV", "__ZTI", "__ZTS", "__ZGV", "__ZZ", "__ZNSs4_Rep20_S_empty",
+        "___stderrp", "___stdoutp", "___stdinp", "__DefaultRuneLocale", "___stack_chk_guard",
+        "_CGRectZero", "_CGPointZero", "_CGSizeZero", "_CGAffineTransformIdentity", "_CATransform3DIdentity",
+        "_NSDefault", "_NSRunLoop", "_NSHTTP", "_NSInvalid", "_NSLocalized", "_NSLocale", "_NSError",
+        "_MPMedia", "_MPMovie", "_UIApplication", "_UITextField"
+    };
+    for (unsigned i = 0; i < sizeof(pre) / sizeof(pre[0]); i++)
+        if (!strncmp(name, pre[i], strlen(pre[i])))
+            return 1;
+    size_t l = strlen(name);
+    return (l > 3 && !strcmp(name + l - 3, "Key")) || (l > 12 && !strcmp(name + l - 12, "Notification"));
 }
 
 static uintptr_t make_unimpl_data(const char *name) {
@@ -221,13 +249,17 @@ static void apply_rebase(const char *rebase_path) {
         uint32_t va = entries[i];
         if (va >= data_vm && va < data_vm + data_size) {
             uint32_t *ptr = (uint32_t *)(MACHO_SLIDE + va);
-            *ptr += MACHO_SLIDE;
-            applied++;
+            if (*ptr >= img_lo && *ptr < img_hi) {
+                *ptr += MACHO_SLIDE;
+                applied++;
+            }
         } else if (va >= text_vm && va < text_vm + text_size) {
             // Rebase on text section stubs
             uint32_t *ptr = (uint32_t *)(text_buf + (va - text_vm));
-            *ptr += MACHO_SLIDE;
-            applied++;
+            if (*ptr >= img_lo && *ptr < img_hi) {
+                *ptr += MACHO_SLIDE;
+                applied++;
+            }
         }
     }
     free(entries);
@@ -294,21 +326,26 @@ int macho_load(const char *bin_path, const char *rebase_path) {
     uint32_t ncmds = *(uint32_t *)(d + 16);
     uint32_t off = 28;
     segment_command *seg_text = NULL, *seg_data = NULL;
-    section *sects[64];
-    int nsects_total = 0;
+    g_nsects = 0;
+    img_lo = 0xFFFFFFFF;
+    img_hi = 0;
 
     for (uint32_t c = 0; c < ncmds; c++) {
         uint32_t cmd = *(uint32_t *)(d + off);
         uint32_t size = *(uint32_t *)(d + off + 4);
         if (cmd == LC_SEGMENT) {
             segment_command *s = (segment_command *)(d + off + 8);
+            if (strncmp(s->segname, "__PAGEZERO", 16) && strncmp(s->segname, "__LINKEDIT", 16) && s->vmsize) {
+                if (s->vmaddr < img_lo) img_lo = s->vmaddr;
+                if (s->vmaddr + s->vmsize > img_hi) img_hi = s->vmaddr + s->vmsize;
+            }
             if (!strcmp(s->segname, "__TEXT"))
                 seg_text = s;
             else if (!strcmp(s->segname, "__DATA"))
                 seg_data = s;
             section *sec = (section *)(d + off + 56);
-            for (uint32_t i = 0; i < s->nsects && nsects_total < 64; i++)
-                sects[nsects_total++] = &sec[i];
+            for (uint32_t i = 0; i < s->nsects && g_nsects < MAX_SECTS; i++)
+                g_sects[g_nsects++] = &sec[i];
         } else if (cmd == LC_SYMTAB) {
             uint32_t *p = (uint32_t *)(d + off + 8);
             symtab = (nlist *)(d + p[0]);
@@ -345,6 +382,7 @@ int macho_load(const char *bin_path, const char *rebase_path) {
     text_size = ALIGN(seg_text->vmsize, 0x1000);
     data_vm = seg_data->vmaddr;
     data_size = ALIGN(seg_data->vmsize, 0x1000);
+    img_hi = ALIGN(img_hi, 0x1000);
 
     if (macho_entry_addr) {
         if (macho_entry_is_offset) {
@@ -360,28 +398,49 @@ int macho_load(const char *bin_path, const char *rebase_path) {
     l_info("__DATA vm: 0x%08X (size 0x%08X) -> real 0x%08X",
            (unsigned)data_vm, (unsigned)data_size, (unsigned)(MACHO_SLIDE + data_vm));
 
-    // Memory block allocations
-    SceUID text_blk = sceKernelAllocMemBlockForVM("macho_text", text_size);
-    if (text_blk < 0)
-        fatal_error("sceKernelAllocMemBlockForVM(text) = 0x%08X", (unsigned)text_blk);
-    void *text_ptr = NULL;
-    sceKernelGetMemBlockBase(text_blk, &text_ptr);
-    text_real = (uintptr_t)text_ptr;
+    // Fixed-address memory block allocations via kubridge (required so MACHO_SLIDE + vmaddr is mapped)
+    SceKernelAllocMemBlockKernelOpt opt;
+    void *base = NULL;
 
-    SceUID data_blk = sceKernelAllocMemBlockForVM("macho_data", data_size);
+    uintptr_t thunk_addr = MACHO_SLIDE + img_lo - THUNK_ARENA_SIZE;
+    memset(&opt, 0, sizeof(opt));
+    opt.size = sizeof(opt);
+    opt.attr = 0x1;
+    opt.field_C = thunk_addr;
+    SceUID thunk_blk = kuKernelAllocMemBlock("macho_thunks", SCE_KERNEL_MEMBLOCK_TYPE_USER_RX, THUNK_ARENA_SIZE, &opt);
+    if (thunk_blk < 0)
+        fatal_error("kuKernelAllocMemBlock(thunks) = 0x%08X (is kubridge.skprx loaded?)", (unsigned)thunk_blk);
+    sceKernelGetMemBlockBase(thunk_blk, &base);
+    if ((uintptr_t)base != thunk_addr)
+        fatal_error("macho_thunks mapped at %p instead of 0x%08X", base, (unsigned)thunk_addr);
+    thunk_head = (uint32_t *)base;
+    thunk_end = thunk_head + (THUNK_ARENA_SIZE / 4);
+
+    uintptr_t text_addr = MACHO_SLIDE + (text_vm & ~0xFFF);
+    memset(&opt, 0, sizeof(opt));
+    opt.size = sizeof(opt);
+    opt.attr = 0x1;
+    opt.field_C = text_addr;
+    SceUID text_blk = kuKernelAllocMemBlock("macho_text", SCE_KERNEL_MEMBLOCK_TYPE_USER_RX, text_size, &opt);
+    if (text_blk < 0)
+        fatal_error("kuKernelAllocMemBlock(text) = 0x%08X", (unsigned)text_blk);
+    sceKernelGetMemBlockBase(text_blk, &base);
+    if ((uintptr_t)base != text_addr)
+        fatal_error("macho_text mapped at %p instead of 0x%08X", base, (unsigned)text_addr);
+    text_real = (uintptr_t)base;
+
+    uintptr_t data_addr = MACHO_SLIDE + (data_vm & ~0xFFF);
+    memset(&opt, 0, sizeof(opt));
+    opt.size = sizeof(opt);
+    opt.attr = 0x1;
+    opt.field_C = data_addr;
+    SceUID data_blk = kuKernelAllocMemBlock("macho_data", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, data_size, &opt);
     if (data_blk < 0)
-        fatal_error("sceKernelAllocMemBlockForVM(data) = 0x%08X", (unsigned)data_blk);
+        fatal_error("kuKernelAllocMemBlock(data) = 0x%08X", (unsigned)data_blk);
     void *data_ptr = NULL;
     sceKernelGetMemBlockBase(data_blk, &data_ptr);
-
-    // Executable thunk arena
-    SceUID thunk_blk = sceKernelAllocMemBlockForVM("macho_thunks", THUNK_ARENA_SIZE);
-    void *thunk_ptr = NULL;
-    if (thunk_blk >= 0) {
-        sceKernelGetMemBlockBase(thunk_blk, &thunk_ptr);
-        thunk_head = (uint32_t *)thunk_ptr;
-        thunk_end = thunk_head + (THUNK_ARENA_SIZE / 4);
-    }
+    if ((uintptr_t)data_ptr != data_addr)
+        fatal_error("macho_data mapped at %p instead of 0x%08X", data_ptr, (unsigned)data_addr);
 
     // Copy segment contents
     text_buf = malloc(text_size);
@@ -389,11 +448,11 @@ int macho_load(const char *bin_path, const char *rebase_path) {
     memcpy(text_buf, d + seg_text->fileoff, seg_text->filesize);
 
     memset(data_ptr, 0, data_size);
-    memcpy(data_ptr, d + seg_data->fileoff, seg_data->filesize);
+    memcpy((void *)(MACHO_SLIDE + data_vm), d + seg_data->fileoff, seg_data->filesize);
 
     // Initialize special sections
-    for (int i = 0; i < nsects_total; i++) {
-        section *s = sects[i];
+    for (int i = 0; i < g_nsects; i++) {
+        section *s = g_sects[i];
         if (!strcmp(s->sectname, "__mod_init_func")) {
             mod_init_addr = MACHO_SLIDE + s->addr;
             mod_init_count = s->size / 4;
@@ -403,18 +462,19 @@ int macho_load(const char *bin_path, const char *rebase_path) {
     // Resolve dynamic symbol imports (indirect symbols and pointer stubs)
     if (dysym) {
         uint32_t *indirect = (uint32_t *)(d + dysym->indirectsymoff);
-        for (int s_idx = 0; s_idx < nsects_total; s_idx++) {
-            section *s = sects[s_idx];
+        for (int s_idx = 0; s_idx < g_nsects; s_idx++) {
+            section *s = g_sects[s_idx];
             uint32_t type = s->flags & 0xFF;
             if (type == S_NON_LAZY_SYMBOL_POINTERS || type == S_LAZY_SYMBOL_POINTERS) {
                 uint32_t nslots = s->size / 4;
                 uint32_t *slots = (uint32_t *)(MACHO_SLIDE + s->addr);
                 for (uint32_t i = 0; i < nslots; i++) {
                     uint32_t sym_idx = indirect[s->reserved1 + i];
-                    if (sym_idx & INDIRECT_SYMBOL_LOCAL) {
+                    if ((sym_idx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) == INDIRECT_SYMBOL_LOCAL) {
                         slots[i] += MACHO_SLIDE;
-                    } else if (!(sym_idx & INDIRECT_SYMBOL_ABS)) {
-                        const char *name = strtab + symtab[sym_idx].n_strx;
+                    } else if (!(sym_idx & INDIRECT_SYMBOL_ABS) && sym_idx < nsyms) {
+                        const nlist *sym = &symtab[sym_idx];
+                        const char *name = strtab + sym->n_strx;
                         const import_entry *imp = imports_lookup(name);
                         if (imp) {
                             if (imp->data) {
@@ -422,6 +482,11 @@ int macho_load(const char *bin_path, const char *rebase_path) {
                             } else {
                                 slots[i] = make_thunk(imp->addr, ml_align_call);
                             }
+                        } else if ((sym->n_type & N_TYPE) == N_SECT && sym->n_value) {
+                            uintptr_t a = MACHO_SLIDE + sym->n_value;
+                            if (sym->n_desc & N_ARM_THUMB_DEF)
+                                a |= 1;
+                            slots[i] = a;
                         } else {
                             if (is_data_symbol(name)) {
                                 slots[i] = make_unimpl_data(name);
@@ -432,6 +497,42 @@ int macho_load(const char *bin_path, const char *rebase_path) {
                     }
                 }
             }
+        }
+        if (dysym->extreloff && dysym->nextrel) {
+            typedef struct {
+                int32_t r_address;
+                uint32_t r_info;
+            } relocation_info;
+            const relocation_info *rels = (const relocation_info *)(d + dysym->extreloff);
+            uint32_t ext_applied = 0;
+            for (uint32_t i = 0; i < dysym->nextrel; i++) {
+                uint32_t r_addr = (uint32_t)rels[i].r_address;
+                uint32_t r_info = rels[i].r_info;
+                uint32_t r_sym = r_info & 0x00FFFFFFu;
+                uint32_t r_ext = (r_info >> 27) & 1u;
+                uint32_t r_type = (r_info >> 28) & 0xFu;
+                if (!r_ext || r_type != 0 || r_sym >= nsyms)
+                    continue;
+                if (r_addr < data_vm || r_addr >= data_vm + data_size)
+                    continue;
+                const nlist *sym = &symtab[r_sym];
+                const char *name = strtab + sym->n_strx;
+                uintptr_t val = 0;
+                const import_entry *imp = imports_lookup(name);
+                if (imp) {
+                    val = imp->data ? imp->addr : make_thunk(imp->addr, ml_align_call);
+                } else if ((sym->n_type & N_TYPE) == N_SECT && sym->n_value) {
+                    val = MACHO_SLIDE + sym->n_value;
+                    if (sym->n_desc & N_ARM_THUMB_DEF)
+                        val |= 1;
+                } else {
+                    val = is_data_symbol(name) ? make_unimpl_data(name) : make_unimpl_thunk(name);
+                }
+                uint32_t *slot = (uint32_t *)(MACHO_SLIDE + r_addr);
+                *slot += (uint32_t)val;
+                ext_applied++;
+            }
+            l_info("External relocations applied: %u", (unsigned)ext_applied);
         }
     }
 

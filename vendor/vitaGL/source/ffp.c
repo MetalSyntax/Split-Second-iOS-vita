@@ -888,38 +888,44 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
 				switch (texture_units[base_texture_id + i].env_mode) {
 				case MODULATE:
 					if (unused_mode[MODULATE]) {
-						sprintf(texenv_shad, "%s\n%s", texenv_shad, modulate_src);
+						strcat(texenv_shad, "\n");
+						strcat(texenv_shad, modulate_src);
 						unused_mode[MODULATE] = GL_FALSE;
 					}
 					break;
 				case DECAL:
 					if (unused_mode[DECAL]) {
-						sprintf(texenv_shad, "%s\n%s", texenv_shad, decal_src);
+						strcat(texenv_shad, "\n");
+						strcat(texenv_shad, decal_src);
 						unused_mode[DECAL] = GL_FALSE;
 					}
 					break;
 				case BLEND:
 					if (unused_mode[BLEND]) {
-						sprintf(texenv_shad, "%s\n%s", texenv_shad, blend_src);
+						strcat(texenv_shad, "\n");
+						strcat(texenv_shad, blend_src);
 						unused_mode[BLEND] = GL_FALSE;
 					}
 					break;
 				case ADD:
 					if (unused_mode[ADD]) {
-						sprintf(texenv_shad, "%s\n%s", texenv_shad, add_src);
+						strcat(texenv_shad, "\n");
+						strcat(texenv_shad, add_src);
 						unused_mode[ADD] = GL_FALSE;
 					}
 					break;
 				case REPLACE:
 					if (unused_mode[REPLACE]) {
-						sprintf(texenv_shad, "%s\n%s", texenv_shad, replace_src);
+						strcat(texenv_shad, "\n");
+						strcat(texenv_shad, replace_src);
 						unused_mode[REPLACE] = GL_FALSE;
 					}
 					break;
 #ifndef DISABLE_TEXTURE_COMBINER
 				case COMBINE:
 					setup_combiner_pass(i, tmp);
-					sprintf(texenv_shad, "%s\n%s", texenv_shad, tmp);
+					strcat(texenv_shad, "\n");
+					strcat(texenv_shad, tmp);
 					break;
 #endif
 				default:

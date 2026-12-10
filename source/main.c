@@ -13,6 +13,7 @@
 #include <psp2/system_param.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "darwin.h"
 #include "gles.h"
@@ -87,38 +88,81 @@ int main(int argc, char *argv[]) {
     gles_init();
     darwin_init();
     input_init();
+    objc_init();
 
-    // Load guest Mach-O executable
-    // Note: Executable is loaded from inside bundle game_app/
-    // or custom filename configured in patch.c / CMakeLists
+    // Locate and load guest Mach-O executable
     l_info("Loading primary Mach-O executable...");
-    int res = macho_load(BUNDLE_PATH "splitsecond", DATA_PATH "rebase.bin");
-    if (res < 0) {
-        // Fallback error if game binary cannot be accessed
-        fatal_error("Failed to load Mach-O executable at %s", BUNDLE_PATH "splitsecond");
+    static const char *const exec_candidates[] = {
+        BUNDLE_PATH "splitsecond",
+        DATA_PATH "game_app/splitsecond",
+        "app0:splitsecond.app/splitsecond",
+    };
+    static const char *const bundle_dirs[] = {
+        BUNDLE_PATH,
+        DATA_PATH "game_app/",
+        "app0:splitsecond.app/",
+    };
+    int exec_idx = -1;
+    for (int i = 0; i < 3; i++) {
+        if (sceIoGetstat(exec_candidates[i], &(SceIoStat){0}) >= 0) {
+            exec_idx = i;
+            break;
+        }
     }
+    if (exec_idx < 0) {
+        l_error("No se encontró el ejecutable Mach-O en ninguna ruta esperada:");
+        for (int i = 0; i < 3; i++)
+            l_info("  %s -> FALTA", exec_candidates[i]);
+        l_info("Diagnóstico de %s:", DATA_PATH);
+        l_info("  DATA_PATH dir: %s", sceIoGetstat(DATA_PATH, &(SceIoStat){0}) >= 0 ? "OK" : "FALTA");
+        l_info("  rebase.bin: %s", sceIoGetstat(DATA_PATH "rebase.bin", &(SceIoStat){0}) >= 0 ? "OK" : "FALTA");
+        fatal_error("Failed to open %s (deploy ux0_data/splitsecond/ via tools/deploy_data.py)", exec_candidates[0]);
+    }
+    int res = macho_load(exec_candidates[exec_idx], DATA_PATH "rebase.bin");
+    if (res < 0) {
+        fatal_error("Failed to load Mach-O executable at %s", exec_candidates[exec_idx]);
+    }
+    chdir(bundle_dirs[exec_idx]);
 
     // Initialize game-specific hooks and memory patches
     patch_init();
 
+    // Initialize ObjC 2.0 classes, selectors, and CFStrings from the loaded Mach-O image
+    objc_init_image();
+
     // Execute C/C++ static constructors (__mod_init_func)
     macho_run_inits();
 
-    // Locate entry point
+    // Locate _main (stripped binaries start at crt1 'start', which calls main via bl/blx)
     uintptr_t entry = macho_sym("_main");
-    if (!entry)
-        entry = macho_sym("_SDL_main");
-    if (!entry)
-        entry = macho_sym("_startClet");
-    if (!entry)
-        entry = macho_entry();
+    if (!entry) {
+        uintptr_t start = macho_entry();
+        if (start && !(start & 1)) {
+            for (uint32_t *p = (uint32_t *)start; p < (uint32_t *)start + 48; p++) {
+                uint32_t w = *p;
+                int32_t off = (int32_t)(w << 8) >> 6;
+                if ((w >> 24) == 0xEB) {
+                    entry = (uintptr_t)p + 8 + off;
+                    break;
+                }
+                if ((w >> 25) == 0x7D) {
+                    entry = ((uintptr_t)p + 8 + off + ((w >> 23) & 2)) | 1;
+                    break;
+                }
+            }
+        }
+        if (!entry)
+            entry = start;
+    }
 
     if (entry) {
+        static char *g_argv[] = {"/var/mobile/Applications/00000000-0000-0000-0000-000000000000/splitsecond.app/splitsecond", NULL};
+        static char *g_envp[] = {NULL};
         l_info("Jumping to guest entry point at 0x%08X (Mach-O offset 0x%08X)",
                (unsigned)entry, (unsigned)(entry - MACHO_SLIDE));
-        call_guest((void *)entry, 0, 0, 0, 0);
+        call_guest((void *)entry, 1, (uint32_t)g_argv, (uint32_t)g_envp, (uint32_t)g_envp);
     } else {
-        l_warn("Neither '_main' nor '_startClet' found; entering default event loop...");
+        l_warn("Neither '_main' nor entry point found; entering default event loop...");
     }
 
     // Main fallback event loop if game relies on timers or callbacks
