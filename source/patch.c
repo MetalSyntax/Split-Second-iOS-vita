@@ -113,6 +113,27 @@ void patch_init(void) {
     patch_arm32(0x000c74a0, 0xee700ae0); // vsub.f32 s1, s1, s1
     patch_arm32(0x000c752c, 0xee333a43); // vsub.f32 s6, s6, s6
     l_info("Patched virtual HUD button opacity to 0%%");
+
+    // Evitar Alignment Fault en fin de carrera (0x0018dc74..0x0018deb8):
+    // El compilador ARMv6 emitió stmia sobre r8+17 (1 mod 4). Reemplazar con bucle memcpy(36).
+    static const uint32_t race_end_fix[] = {
+        0xe59d400c, // ldr  r4, [sp, #12]   ; count
+        0xe596a01c, // ldr  sl, [r6, #28]   ; src
+        0xe596b020, // ldr  fp, [r6, #32]   ; stride
+        0xe1a00005, // mov  r0, r5          ; dst (r8 + 17)
+        0xe1a0100a, // mov  r1, sl
+        0xe3a02024, // mov  r2, #36
+        0xeb0f3a5b, // bl   0x0055c600      ; memcpy
+        0xe2855024, // add  r5, r5, #36
+        0xe08aa00b, // add  sl, sl, fp
+        0xe2544001, // subs r4, r4, #1
+        0x1afffff7, // bne  -0x24
+        0xea000084, // b    0x0018deb8
+    };
+    for (size_t i = 0; i < sizeof(race_end_fix) / sizeof(race_end_fix[0]); i++) {
+        patch_arm32(0x0018dc74 + (uint32_t)(i * 4), race_end_fix[i]);
+    }
+    l_info("Patched unaligned stmia in race-end serializer (0x0018dc74)");
 }
 
 void patch_frame(void) {
